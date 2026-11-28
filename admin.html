@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<title>Fisher Work Orders – Admin</title>
+<style>
+  :root { --red:#b3261e; --ink:#1d1b1a; --muted:#6b6560; --line:#ddd6cf; --bg:#f7f4f0; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:16px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; color:var(--ink); background:var(--bg); }
+  header { background:#2b2622; color:#fff; padding:12px 14px; position:sticky; top:0; z-index:2; }
+  header h1 { margin:0; font-size:18px; }
+  .bar { display:flex; gap:8px; flex-wrap:wrap; margin-top:8px; align-items:center; }
+  .bar button { background:#4a423c; color:#fff; border:0; border-radius:16px; padding:6px 12px; font-size:14px; }
+  .bar button.on { background:#fff; color:#2b2622; font-weight:700; }
+  #info { font-size:12px; opacity:.8; }
+  main { max-width:720px; margin:0 auto; padding:12px; }
+  .card { background:#fff; border:1px solid var(--line); border-left:6px solid #7c9a82; border-radius:12px; padding:12px; margin-bottom:12px; }
+  .card.urgent { border-left-color:var(--red); }
+  .card.closed { opacity:.75; border-left-color:#aaa; }
+  .top { display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+  .pill { display:inline-block; font-size:12px; font-weight:700; padding:2px 8px; border-radius:10px; background:#eee; margin-right:4px; }
+  .pill.urgent { background:#fdecea; color:var(--red); }
+  .pill.new { background:#fff3cd; color:#7a5b00; }
+  .pill.closed { background:#e6e6e6; color:#555; }
+  .meta { color:var(--muted); font-size:13px; }
+  .desc { white-space:pre-wrap; margin:8px 0; font-size:16px; }
+  .notes { font-size:14px; border-top:1px dashed var(--line); margin-top:8px; padding-top:6px; }
+  .notes div { margin:2px 0; }
+  .acts { display:flex; gap:6px; flex-wrap:wrap; margin-top:10px; }
+  .acts button { padding:9px 12px; border-radius:10px; border:1px solid var(--line); background:#f4f1ed; font-size:15px; color:var(--ink); }
+  .acts button.primary { background:#2b2622; color:#fff; border-color:#2b2622; }
+  .form { margin-top:8px; display:none; }
+  .form textarea, .form input { width:100%; font-size:16px; padding:10px; border:1px solid var(--line); border-radius:8px; }
+  .form .acts { margin-top:6px; }
+  img.ph { max-width:100%; max-height:320px; border-radius:8px; margin-top:6px; display:block; }
+  .empty { text-align:center; color:var(--muted); padding:30px 0; }
+  .warn { background:#fff3cd; border:1px solid #e5cf86; padding:10px; border-radius:8px; margin-bottom:12px; font-size:14px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Fisher Theatre – Work Orders</h1>
+  <div class="bar">
+    <button data-f="open" class="on">Open</button><button data-f="closed">Closed</button><button data-f="all">All</button>
+    <button id="refresh">↻ Refresh</button><span id="info"></span>
+  </div>
+</header>
+<main><div id="warn"></div><div id="list"><p class="empty">Loading…</p></div></main>
+<script src="config.js"></script>
+<script src="wo-common.js"></script>
+<script>
+(function () {
+  var C = window.WO_CONFIG, S = crypto.subtle, enc = new TextEncoder(), dec = new TextDecoder();
+  var filter = "open", priv = null, adminKey = null, reports = {}, events = [], photoCache = {};
+  var $ = function (id) { return document.getElementById(id); };
+  function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]; }); }
+
+  // ---- key handling: #k=<admin key> in the link; remembered on this phone afterwards
+  var m = location.hash.match(/k=([A-Za-z0-9_\-\.]+)/);
+  if (m) { localStorage.setItem("wo_admin_key", m[1]); history.replaceState(null, "", location.pathname); }
+  var keyStr = localStorage.getItem("wo_admin_key");
+  if (!keyStr) { $("list").innerHTML = '<p class="empty">Open this page with your private admin link once on this phone.</p>'; return; }
+  var kp = keyStr.split(".");
+
+  function ago(t) { var s = Date.now() / 1000 - t; if (s < 90) return "just now"; if (s < 5400) return Math.round(s / 60) + " min ago"; if (s < 129600) return Math.round(s / 3600) + " h ago"; return Math.round(s / 86400) + " days ago"; }
+  function when(t) { return new Date(t * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }); }
+
+  async function init() {
+    priv = await S.importKey("jwk", { kty: "EC", crv: "P-256", d: kp[0], x: kp[1], y: kp[2], ext: true }, { name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
+    adminKey = await S.importKey("raw", await S.digest("SHA-256", enc.encode("fisher-wo-admin|" + kp[0])), "AES-GCM", false, ["encrypt", "decrypt"]);
+    await load();
+    setInterval(load, 60000);
+    document.addEventListener("visibilitychange", function () { if (!document.hidden) load(); });
+  }
+  async function recordKey(epk) {
+    var pub = await S.importKey("jwk", { kty: "EC", crv: "P-256", x: epk.x, y: epk.y, ext: true }, { name: "ECDH", namedCurve: "P-256" }, false, []);
+    var bits = await S.deriveBits({ name: "ECDH", public: pub }, priv, 256);
+    return S.importKey("raw", await S.digest("SHA-256", bits), "AES-GCM", false, ["decrypt"]);
+  }
+  async function open(key, iv, ct) { return new Uint8Array(await S.decrypt({ name: "AES-GCM", iv: WO.unb64u(iv) }, key, WO.unb64u(ct))); }
+  async function getJson(url) { var r = await fetch(url, { cache: "no-store" }); if (!r.ok) throw new Error(r.status); return r.json(); }
+  async function poll(topic) {
+    var r = await fetch(C.ntfy + "/" + topic + "/json?poll=1&since=all", { cache: "no-store" });
+    if (!r.ok) throw new Error("ntfy " + r.status);
+    return (await r.text()).split("\n").filter(Boolean).map(function (l) { return JSON.parse(l); }).filter(function (x) { return x.event === "message"; });
+  }
+  async function decEvent(e) {
+    try { var p = e.message.split("."); var j = JSON.parse(dec.decode(await open(adminKey, p[0], p[1]))); j._id = e.id; j._t = e.time; return j; } catch (x) { return null; }
+  }
+
+  async function load() {
+    var warn = [], t = Date.now();
+    var arch = await Promise.all([getJson(C.archiveBase + "records.json?t=" + t).catch(function () { warn.push("archive unavailable"); return []; }),
+      getJson(C.archiveBase + "events.json?t=" + t).catch(function () { return []; }),
+      getJson(C.archiveBase + "meta.json?t=" + t).catch(function () { return {}; })]);
+    var live = await Promise.all([poll(C.notifyTopic).catch(function () { warn.push("ntfy.sh unreachable"); return []; }), poll(C.adminTopic).catch(function () { return []; })]);
+    for (var i = 0; i < arch[0].length; i++) {
+      var a = arch[0][i]; if (reports[a.id] && reports[a.id]._archived) continue;
+      try {
+        var k = await recordKey(a.epk); var plain = JSON.parse(dec.decode(await open(k, a.iv, a.ct)));
+        var r = WO.parseReport(plain); r._archived = true; r._key = k; r._photo = a.photo;
+        if (reports[a.id] && reports[a.id].photoUrl) r.photoUrl = reports[a.id].photoUrl;
+        reports[a.id] = r;
+      } catch (x) { /* not ours / corrupt */ }
+    }
+    live[0].forEach(function (msg) { if (!reports[msg.id]) reports[msg.id] = WO.parseReport(msg); else if (msg.attachment) reports[msg.id].photoUrl = msg.attachment.url; });
+    var all = {}, list = arch[1].concat(live[1]);
+    for (var j = 0; j < list.length; j++) { if (all[list[j].id]) continue; var ev = await decEvent(list[j]); if (ev) all[list[j].id] = ev; }
+    events = Object.keys(all).map(function (k) { return all[k]; }).sort(function (a, b) { return (a.at || 0) - (b.at || 0); });
+    if (arch[2].heartbeat) { var age = (Date.now() - new Date(arch[2].heartbeat + "T23:59:59Z")) / 86400000; if (age > 2) warn.push("archiver hasn't run since " + arch[2].heartbeat + " — reports older than 12 h may be missing"); }
+    $("warn").innerHTML = warn.length ? '<div class="warn">⚠ ' + esc(warn.join("; ")) + "</div>" : "";
+    $("info").textContent = "Updated " + new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    render();
+  }
+
+  function state() {
+    var byRef = {};
+    Object.keys(reports).forEach(function (id) { var r = reports[id]; if (!byRef[r.ref] || byRef[r.ref].time > r.time) byRef[r.ref] = Object.assign({}, r, { status: "new", assignee: "", notes: [], resolution: "" }); });
+    events.forEach(function (e) {
+      var w = byRef[e.ref]; if (!w) return; var at = (e.at || e._t * 1000) / 1000;
+      if (e.a === "ack") { if (w.status !== "closed") w.status = w.assignee ? "assigned" : "acknowledged"; w.notes.push({ t: at, x: "Acknowledged" }); }
+      else if (e.a === "assign") { w.assignee = e.text; if (w.status !== "closed") w.status = "assigned"; w.notes.push({ t: at, x: "Assigned to " + e.text }); }
+      else if (e.a === "note") w.notes.push({ t: at, x: "Note: " + e.text });
+      else if (e.a === "close") { w.status = "closed"; w.resolution = e.text; w.closedAt = at; w.notes.push({ t: at, x: "Closed: " + e.text }); }
+      else if (e.a === "reopen") { w.status = w.assignee ? "assigned" : "acknowledged"; w.notes.push({ t: at, x: "Reopened" + (e.text ? ": " + e.text : "") }); }
+    });
+    return Object.keys(byRef).map(function (k) { return byRef[k]; });
+  }
+
+  function render() {
+    var items = state();
+    var counts = { open: 0, closed: 0 }; items.forEach(function (w) { counts[w.status === "closed" ? "closed" : "open"]++; });
+    document.querySelector('[data-f=open]').textContent = "Open (" + counts.open + ")";
+    document.querySelector('[data-f=closed]').textContent = "Closed (" + counts.closed + ")";
+    items = items.filter(function (w) { return filter === "all" || (filter === "closed" ? w.status === "closed" : w.status !== "closed"); });
+    items.sort(function (a, b) {
+      if (filter === "closed") return (b.closedAt || 0) - (a.closedAt || 0);
+      var ca = a.status === "closed", cb = b.status === "closed"; if (ca !== cb) return ca ? 1 : -1;
+      var sa = a.severity === "urgent" ? 0 : 1, sb = b.severity === "urgent" ? 0 : 1; if (sa !== sb) return sa - sb;
+      return a.time - b.time; // oldest first within severity
+    });
+    if (!items.length) { $("list").innerHTML = '<p class="empty">' + (filter === "open" ? "No open work orders. 🎉" : "Nothing here.") + "</p>"; return; }
+    $("list").innerHTML = items.map(function (w) {
+      var hasPhoto = w._photo || w.photoUrl;
+      return '<div class="card ' + (w.severity === "urgent" ? "urgent " : "") + (w.status === "closed" ? "closed" : "") + '" data-ref="' + esc(w.ref) + '">' +
+        '<div class="top"><div><span class="pill ' + (w.severity === "urgent" ? "urgent" : "") + '">' + (w.severity === "urgent" ? "URGENT" : "Routine") + '</span>' +
+        '<span class="pill ' + w.status + '">' + w.status + '</span></div><div class="meta">' + esc(w.ref) + "</div></div>" +
+        '<div style="margin-top:6px;font-weight:700">' + esc(w.location || "(no location)") + "</div>" +
+        '<div class="meta">' + esc(w.name || "unknown") + " · " + when(w.time) + " · " + ago(w.time) + (w.assignee ? " · Assigned: " + esc(w.assignee) : "") + "</div>" +
+        '<div class="desc">' + esc(w.description) + "</div>" +
+        (hasPhoto ? '<div class="phbox"><button class="acts-btn" data-act="photo">📷 Show photo</button></div>' : "") +
+        (w.notes.length ? '<div class="notes">' + w.notes.map(function (n) { return "<div>" + esc(when(n.t)) + " – " + esc(n.x) + "</div>"; }).join("") + "</div>" : "") +
+        '<div class="acts">' + (w.status === "closed" ? '<button data-act="reopen">Reopen</button>' :
+          (w.status === "new" ? '<button class="primary" data-act="ack">Acknowledge</button>' : "") +
+          '<button data-act="assign">Assign</button><button data-act="note">Add note</button><button data-act="close">Close</button>') + "</div>" +
+        '<div class="form"><textarea rows="2"></textarea><div class="acts"><button class="primary" data-act="save">Save</button><button data-act="cancel">Cancel</button></div></div></div>';
+    }).join("");
+    // auto-show photos on open urgent items
+    document.querySelectorAll(".card").forEach(function (c) { var w = find(c.dataset.ref); if (w && w.status !== "closed" && (w._photo || w.photoUrl)) showPhoto(c, w); });
+  }
+  function find(ref) { return state().filter(function (w) { return w.ref === ref; })[0]; }
+  async function showPhoto(card, w) {
+    var box = card.querySelector(".phbox"); if (!box) return;
+    try {
+      var url = photoCache[w.ref];
+      if (!url && w._photo && w._key) { var p = await getJson(C.archiveBase + w._photo); url = URL.createObjectURL(new Blob([await open(w._key, p.iv, p.ct)], { type: "image/jpeg" })); }
+      if (!url && w.photoUrl) url = w.photoUrl;
+      if (!url) throw 0;
+      photoCache[w.ref] = url;
+      box.innerHTML = '<a href="' + esc(url) + '" target="_blank" rel="noopener"><img class="ph" src="' + esc(url) + '" alt="photo"></a>';
+    } catch (x) { box.innerHTML = '<div class="meta">Photo not available (it may have expired before it was archived).</div>'; }
+  }
+  async function send(ref, a, text) {
+    var ev = { ref: ref, a: a, text: text || "", at: Date.now() };
+    var iv = crypto.getRandomValues(new Uint8Array(12));
+    var ct = await S.encrypt({ name: "AES-GCM", iv: iv }, adminKey, enc.encode(JSON.stringify(ev)));
+    var r = await fetch(C.ntfy + "/", { method: "POST", body: JSON.stringify({ topic: C.adminTopic, message: WO.b64u(iv) + "." + WO.b64u(ct), priority: 1 }) });
+    if (!r.ok) throw new Error("save failed " + r.status);
+    var j = await r.json(); ev._id = j.id; ev._t = j.time; events.push(ev); render();
+  }
+
+  var pending = null;
+  $("list").addEventListener("click", function (e) {
+    var b = e.target.closest("button"); if (!b) return;
+    var card = b.closest(".card"), ref = card.dataset.ref, act = b.dataset.act, form = card.querySelector(".form"), ta = form.querySelector("textarea");
+    if (act === "photo") { showPhoto(card, find(ref)); return; }
+    if (act === "ack") { b.disabled = true; send(ref, "ack").catch(function (x) { alert(x.message); b.disabled = false; }); return; }
+    if (act === "assign" || act === "note" || act === "close" || act === "reopen") {
+      pending = act; form.style.display = "block"; ta.value = "";
+      ta.placeholder = { assign: "Assign to (name or vendor)", note: "Note", close: "Resolution (what was done)", reopen: "Reason (optional)" }[act];
+      ta.focus(); return;
+    }
+    if (act === "cancel") { form.style.display = "none"; return; }
+    if (act === "save") {
+      var v = ta.value.trim(); if (!v && pending !== "reopen") { ta.focus(); return; }
+      b.disabled = true; send(ref, pending, v).catch(function (x) { alert(x.message); b.disabled = false; });
+    }
+  });
+  document.querySelectorAll("[data-f]").forEach(function (b) { b.onclick = function () { filter = b.dataset.f; document.querySelectorAll("[data-f]").forEach(function (x) { x.classList.toggle("on", x === b); }); render(); }; });
+  $("refresh").onclick = function () { load(); };
+  init().catch(function (x) { $("list").innerHTML = '<p class="empty">Admin key on this phone is invalid. Open your private admin link again.</p>'; });
+})();
+</script>
+</body>
+</html>
