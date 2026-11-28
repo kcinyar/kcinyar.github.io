@@ -142,7 +142,7 @@
     var p = {
       title: title, message: body, priority: urgent ? 5 : 3,
       tags: urgent ? "rotating_light,wo" : "wrench,wo",
-      click: C.adminUrl, email: C.email,
+      click: C.adminUrl,
       actions: "view, Open work orders, " + C.adminUrl
     };
     $("send").disabled = true; $("send").textContent = "Sending…";
@@ -151,7 +151,7 @@
       var qs = Object.keys(p).map(function (k) { return k + "=" + encodeURIComponent(p[k]); }).join("&") + "&filename=" + encodeURIComponent(r + ".jpg");
       req = fetch(C.ntfy + "/" + C.notifyTopic + "?" + qs, { method: "PUT", body: photo });
     } else {
-      var j = { topic: C.notifyTopic, title: p.title, message: p.message, priority: p.priority, tags: p.tags.split(","), click: p.click, email: p.email,
+      var j = { topic: C.notifyTopic, title: p.title, message: p.message, priority: p.priority, tags: p.tags.split(","), click: p.click,
         actions: [{ action: "view", label: "Open work orders", url: C.adminUrl }] };
       req = fetch(C.ntfy + "/", { method: "POST", body: JSON.stringify(j) });
     }
